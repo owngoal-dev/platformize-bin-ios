@@ -113,15 +113,23 @@ alone does not establish access to RootHide's app-container installation path.
 Source: https://github.com/roothide/Developer/blob/main/README.md
 
 For libexec payloads that do not use vroot, compile
-`packaging/PROGRAM.launcher.c` as an iOS Mach-O. It asks RootHide's
-`/usr/lib/libroot.dylib` for the physical bootstrap root and exports physical
-PATH, SHELL and default CA/browser paths; the rootless build compiles in
-`/var/jb` and does not load libroot. Preserve explicit CA/browser settings and
-already physical or custom SHELL paths. `execv` is intentional in this tiny,
-single-threaded launcher because a shell script fails when fish hands its
-unprefixed `/bin/sh` shebang to the kernel. Sign launcher and payload
-separately, and test direct execution from sh, zsh and fish on a RootHide
-device.
+`packaging/PROGRAM.launcher.c` as an iOS Mach-O. On RootHide it resolves the
+physical bootstrap root with zero hard `libroot.dylib` dependency: first
+stripping `/usr/bin/<program>` from `_NSGetExecutablePath` + `realpath`, then
+falling back to `<exe_dir>/.jbroot`, `libroothide.dylib` (`jbroot("/")`), and
+finally `libroot.dylib` (`libroot_get_jbroot_prefix`). It then exports physical
+`PATH`, `SHELL` (probing `<prefix>/{bin,usr/bin}/{zsh,bash,sh}` when `SHELL` is
+unset, empty, or non-executable), and default CA/browser paths; the rootless
+build compiles in `/var/jb` and loads no dylibs. Preserve explicit CA/browser
+settings and already physical or custom executable `SHELL` paths. `execv` is
+intentional in this tiny, single-threaded launcher: never ship a `#!/bin/sh`
+launcher under `usr/bin` on RootHide because `vroot_posix_spawn` only translates
+the script path while the kernel tries to open `/bin/sh` on the real rootfs and
+returns `ENOENT` (breaking both non-vroot callers and vroot callers without
+shebang recovery). Sign launcher and payload separately, rewrite any
+`DEBIAN/{preinst,postinst,prerm,postrm}` line 1 to `#!/var/jb/bin/sh` on
+rootless and `#!/bin/sh` on RootHide, and test direct execution from sh, zsh
+and fish on a RootHide device.
 Do not add vroot to a payload while retaining a launcher that exports physical
 paths: the filesystem view must remain consistent across the boundary.
 

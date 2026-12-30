@@ -283,9 +283,28 @@ The generic template installs a CMake payload directly in `usr/bin` and does not
 need a launcher. `packaging/PROGRAM.launcher.c` is the optional example for a
 libexec-based port. Compile it as an iOS Mach-O with `OG_PROGRAM` set to the
 payload name. Set `OG_STATIC_PREFIX` to `/var/jb` for rootless; leave it empty
-for RootHide so it loads `/usr/lib/libroot.dylib` relative to itself and calls
-`libroot_get_jbroot_prefix`. Sign and verify the launcher separately from the
-payload, then test direct execution from sh, zsh and fish on device. A shell
-launcher is not sufficient on RootHide: fish can locate it while the kernel
-still fails to resolve its unprefixed `/bin/sh` shebang. The physical-path
-launcher must not be paired with a vroot-rewritten payload.
+for RootHide so it resolves `<jbroot>` without a hard `libroot.dylib`
+dependency: first derive `<jbroot>` directly from `_NSGetExecutablePath` +
+`realpath` by stripping `/usr/bin/<program>`, then fall back to
+`<exe_dir>/.jbroot`, then `libroothide.dylib` (`jbroot("/")`), and only last
+`libroot.dylib` (`libroot_get_jbroot_prefix`). When `SHELL` is unset, empty, or
+non-executable, probe `<prefix>/{bin,usr/bin}/{zsh,bash,sh}` so hooks and
+subprocesses never fall back to a nonexistent `/bin/sh`. Sign and verify the
+launcher separately from the payload, confirm `otool -L` carries no
+`libroot.dylib` load command, and test direct execution from sh, zsh and fish on
+device.
+
+**RootHide `ENOENT` shebang pitfall and maintainer scripts:** Never ship a
+`#!/bin/sh` executable launcher in `usr/bin` on RootHide (`iphoneos-arm64e`).
+Even when the caller is `symredirect`-ed with `libvrootapi`, `vroot_posix_spawn`
+only translates the script path itself; the kernel tries to open the unprefixed
+`#!/bin/sh` interpreter on the real iOS rootfs and fails with `ENOENT` (and iOS
+can also return `EPERM` on shebang scripts). Non-vroot callers fail the same
+way. Use a Mach-O launcher for `usr/bin/<program>`, and in vroot-linked shells
+or process runners (`fish`, `coreutils`) recover executable shebang scripts with
+a bounded `posix_spawn` retry after checking `X_OK` and rejecting set-ID bits.
+For `DEBIAN/{preinst,postinst,prerm,postrm}` maintainer scripts, always rewrite
+line 1 per layout (`#!/var/jb/bin/sh` for rootless, `#!/bin/sh` for RootHide)
+and verify both the data tree and extracted control archive with
+`scripts/audit-binpack.py`. The physical-path launcher must not be paired with a
+vroot-rewritten payload.
