@@ -9,6 +9,13 @@ import subprocess
 import tempfile
 
 VROOT_PACKAGES = {'wiki.qaq.fish', 'wiki.qaq.uutils'}
+# Pure POSIX-sh utility stand-ins explicitly allowed in usr/bin on RootHide;
+# CLI launchers in usr/bin on RootHide must be Mach-O executables so non-vroot
+# callers do not hit kernel ENOENT on an unprefixed #!/bin/sh shebang.
+ROOTHIDE_USR_BIN_SCRIPTS = {
+    ('wiki.qaq.uutils', 'usr/bin/getent'),
+}
+MAINTAINER_SCRIPTS = ('preinst', 'postinst', 'prerm', 'postrm')
 ENTITLEMENTS = [
     'platform-application',
     'com.apple.private.security.no-sandbox',
@@ -44,14 +51,40 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def audit_script(path, label, expected_shebang):
+    text = path.read_text()
+    lines = text.splitlines()
+    require(bool(lines) and lines[0] == expected_shebang,
+            f'{label}: wrong script interpreter (expected {expected_shebang})')
+    require('@PREFIX@' not in text, f'{label}: unresolved prefix')
+
+
 def audit(deb):
     package = run('dpkg-deb', '-f', str(deb), 'Package')
     architecture = run('dpkg-deb', '-f', str(deb), 'Architecture')
     require(architecture in {'iphoneos-arm64', 'iphoneos-arm64e'}, 'unknown layout')
     roothide = architecture == 'iphoneos-arm64e'
+    expected_shell = '#!' + ('' if roothide else '/var/jb') + '/bin/sh'
     with tempfile.TemporaryDirectory(prefix='binpack-audit-') as scratch:
-        tree = Path(scratch)
+        scratch_path = Path(scratch)
+        tree = scratch_path / 'data'
+        control_dir = scratch_path / 'control'
+        tree.mkdir()
         subprocess.run(['dpkg-deb', '-x', str(deb), str(tree)], check=True)
+        subprocess.run(['dpkg-deb', '-e', str(deb), str(control_dir)], check=True)
+
+        maintainer_scripts = 0
+        for script_name in MAINTAINER_SCRIPTS:
+            script_path = control_dir / script_name
+            if not script_path.exists():
+                continue
+            require(script_path.is_file() and not script_path.is_symlink(),
+                    f'DEBIAN/{script_name}: must be a regular file')
+            require(os.access(script_path, os.X_OK),
+                    f'DEBIAN/{script_name}: lacks execute mode')
+            audit_script(script_path, f'DEBIAN/{script_name}', expected_shell)
+            maintainer_scripts += 1
+
         root = tree if roothide else tree / 'var/jb'
         require((root / 'usr/bin').is_dir(), 'missing usr/bin in expected layout')
         if roothide:
@@ -64,12 +97,21 @@ def audit(deb):
                 continue
             with item.open('rb') as stream:
                 header = stream.read(32)
+            require(item.is_relative_to(root),
+                    f'{item.relative_to(tree)}: file outside expected layout root')
             relative = str(item.relative_to(root))
             if header.startswith(b'#!') and os.access(item, os.X_OK):
-                expected = '#!' + ('' if roothide else '/var/jb') + '/bin/sh'
-                require(item.read_text().splitlines()[0] == expected,
-                        f'{relative}: wrong script interpreter')
-                require('@PREFIX@' not in item.read_text(), f'{relative}: unresolved prefix')
+                if (
+                    roothide
+                    and relative.startswith('usr/bin/')
+                    and (package, relative) not in ROOTHIDE_USR_BIN_SCRIPTS
+                ):
+                    require(
+                        False,
+                        f'{relative}: RootHide usr/bin executable must be a Mach-O launcher, '
+                        'not a shebang script',
+                    )
+                audit_script(item, relative, expected_shell)
                 scripts += 1
             if not header.startswith(b'\xcf\xfa\xed\xfe'):
                 continue
@@ -89,6 +131,8 @@ def audit(deb):
             else:
                 require(not any(dep.startswith('/var/jb/') for dep in dependencies),
                         f'{relative}: RootHide dependency uses /var/jb')
+                require(not any('libroot.dylib' in dep for dep in dependencies),
+                        f'{relative}: RootHide Mach-O must not hard-link libroot.dylib')
             filetype = int.from_bytes(header[12:16], 'little')
             if filetype == 2:  # MH_EXECUTE
                 executables += 1
@@ -117,7 +161,10 @@ def audit(deb):
             require((root / 'usr/libexec/claude/s.dylib').is_file(), 'Claude shim missing')
         if package == 'wiki.qaq.kk':
             require((root / 'usr/libexec/kk/kwwk_KWWKAI.bundle').is_dir(), 'kk catalog missing')
-        print(f'PASS {deb.name}: {executables} executable(s), {libraries} library/libraries, {scripts} script(s)')
+        print(
+            f'PASS {deb.name}: {executables} executable(s), {libraries} library/libraries, '
+            f'{scripts} script(s), {maintainer_scripts} maintainer script(s)'
+        )
 
 
 if __name__ == '__main__':
